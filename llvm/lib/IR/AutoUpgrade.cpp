@@ -1252,8 +1252,90 @@ static bool UpgradeIntrinsicFunction1(Function *F, Function *&NewFn) {
   return false;
 }
 
+static void preserveMaskedParamAttrs(CallBase &Call, Function &Decl,
+                                     Function *Target = nullptr) {
+  LLVMContext &Ctx = Call.getContext();
+  AttributeList Defaults = Intrinsic::getAttributes(Ctx, Decl.getIntrinsicID());
+  for (unsigned I = 0; I < Decl.arg_size(); ++I) {
+    AttrBuilder Params(Ctx);
+    for (Attribute Attr : Decl.getAttributes().getParamAttrs(I)) {
+      Attribute Default = Attr.isStringAttribute()
+                              ? Defaults.getParamAttr(I, Attr.getKindAsString())
+                              : Defaults.getParamAttr(I, Attr.getKindAsEnum());
+      Attribute InTarget;
+      if (Target)
+        InTarget =
+            Attr.isStringAttribute()
+                ? Target->getAttributes().getParamAttr(I, Attr.getKindAsString())
+                : Target->getAttributes().getParamAttr(I, Attr.getKindAsEnum());
+      if (Attr != Default && Attr != InTarget)
+        Params.addAttribute(Attr);
+    }
+    if (!Params.hasAttributes())
+      continue;
+    AttrBuilder AtCall(Ctx, Call.getAttributes().getParamAttrs(I));
+    MaybeAlign DeclAlign = Params.getAlignment();
+    MaybeAlign CallAlign = AtCall.getAlignment();
+    Params.merge(AtCall);
+    if (DeclAlign && (!CallAlign || *DeclAlign > *CallAlign))
+      Params.addAlignmentAttr(DeclAlign);
+    for (Attribute::AttrKind Kind : {Attribute::Dereferenceable,
+                                    Attribute::DereferenceableOrNull}) {
+      Attribute Attr = Decl.getAttributes().getParamAttr(I, Kind);
+      if (Attr.isValid() && Attr.getValueAsInt() >
+                                Params.getRawIntAttr(Kind).value_or(0))
+        Params.addAttribute(Attr);
+    }
+    Call.setAttributes(Call.getAttributes().addParamAttributes(Ctx, I, Params));
+  }
+}
+
 bool llvm::UpgradeIntrinsicFunction(Function *F, Function *&NewFn) {
   NewFn = nullptr;
+  Intrinsic::ID OldID = F->getIntrinsicID();
+  const bool IsMasked = F->arg_size() == 3 &&
+                        (OldID == Intrinsic::masked_load ||
+                         OldID == Intrinsic::masked_store ||
+                         OldID == Intrinsic::masked_gather ||
+                         OldID == Intrinsic::masked_scatter);
+  // Keep declaration guarantees until BitcodeReader materializes all calls.
+  if (IsMasked && !F->getParent()->isMaterialized())
+    return false;
+  AttributeList OldAttrs = F->getAttributes();
+  Function *Shared = nullptr;
+  if (IsMasked) {
+    F->removeDeadConstantUsers();
+    // Reject unsupported users before renaming or merging the declaration.
+    for (User *U : F->users()) {
+      auto *Call = dyn_cast<CallBase>(U);
+      if (!Call)
+        report_fatal_error("masked intrinsic must have direct call users: "
+                           "unsupported non-call user");
+      if (!isa<CallInst>(Call))
+        report_fatal_error("masked intrinsic must have direct call users: "
+                           "unsupported invoke or callbr user");
+      if (Call->getCalledOperand() != F)
+        report_fatal_error("masked intrinsic must have direct call users: "
+                           "callee does not match declaration");
+      if (Call->getFunctionType() != F->getFunctionType())
+        report_fatal_error("masked intrinsic must have direct call users: "
+                           "call signature does not match declaration");
+    }
+    SmallVector<Type *, 4> Overloads;
+    if (Intrinsic::getIntrinsicSignature(F, Overloads)) {
+      std::string Name = Intrinsic::getName(OldID, Overloads, F->getParent(),
+                                            F->getFunctionType());
+      Shared = F->getParent()->getFunction(Name);
+      if (Shared == F ||
+          (Shared && Shared->getFunctionType() != F->getFunctionType()))
+        Shared = nullptr;
+      if (Shared)
+        for (User *U : Shared->users())
+          if (auto *Call = dyn_cast<CallBase>(U))
+            if (Call->getCalledFunction() == Shared)
+              preserveMaskedParamAttrs(*Call, *Shared);
+    }
+  }
   bool Upgraded = UpgradeIntrinsicFunction1(F, NewFn);
   assert(F != NewFn && "Intrinsic function upgraded to the same function");
 
@@ -1262,6 +1344,12 @@ bool llvm::UpgradeIntrinsicFunction(Function *F, Function *&NewFn) {
     F = NewFn;
   if (Intrinsic::ID id = F->getIntrinsicID())
     F->setAttributes(Intrinsic::getAttributes(F->getContext(), id));
+  // Keep only intrinsic attributes on shared declarations. Migrate guarantees
+  // specific to an old declaration when upgrading its calls.
+  if (IsMasked && !Shared)
+    for (unsigned I = 0; I < F->arg_size(); ++I)
+      for (Attribute Attr : OldAttrs.getParamAttrs(I))
+        F->addParamAttr(I, Attr);
   return Upgraded;
 }
 
@@ -4441,7 +4529,18 @@ void llvm::UpgradeIntrinsicCall(CallBase *CI, Function *NewFn) {
   case Intrinsic::masked_gather:
   case Intrinsic::masked_scatter: {
     SmallVector<Value *, 4> Args(CI->args());
-    NewCall = Builder.CreateCall(NewFn, Args);
+    SmallVector<OperandBundleDef, 2> Bundles;
+    CI->getOperandBundlesAsDefs(Bundles);
+    if (CI->getFunctionType() != NewFn->getFunctionType())
+      report_fatal_error("masked intrinsic must have direct call users: "
+                         "call signature does not match declaration");
+    preserveMaskedParamAttrs(*CI, *F, NewFn);
+    NewCall = Builder.CreateCall(NewFn->getFunctionType(), NewFn, Args, Bundles);
+    NewCall->setAttributes(CI->getAttributes());
+    NewCall->setCallingConv(CI->getCallingConv());
+    if (auto *Call = dyn_cast<CallInst>(CI))
+      NewCall->setTailCallKind(Call->getTailCallKind());
+    NewCall->copyIRFlags(CI);
     NewCall->copyMetadata(*CI);
     break;
   }

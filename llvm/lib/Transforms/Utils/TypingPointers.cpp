@@ -45,6 +45,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils.h"
 #include "llvm/Transforms/Utils/DowngradeMaskedIntrinsics.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include <map>
 #include <set>
 
@@ -138,6 +139,8 @@ public:
   Constant* processConstantAggregate(ConstantAggregate *CA);
 
   Constant* processConstant(Constant* CVal);
+  void processOperandBundles(IRBuilder<> &Builder, CallBase &Call,
+                             SmallVectorImpl<OperandBundleDef> &Bundles);
 
   GlobalVariable* processGlobalVariable(GlobalVariable* GV);
 
@@ -150,6 +153,9 @@ public:
   void removeRedundantBitCast(Module &M);
   void removeDeadValue();
   void removeFakeCast(Module &M);
+
+  // Rewrite masked signatures together with LLVM 13 pointer conversion.
+  bool processMaskedIntrinsics(Module &M);
 
   bool runOnModule(Module &M);
 };
@@ -204,11 +210,14 @@ static void convertConstantToInstGVs(Module &M) {
   convertUsersOfConstantsToInstructions(ConvertList);
 }
 
+// LLVM 13 limits parameter alignment to 2^29, below the i32 encoding limit.
+static constexpr uint64_t LLVM13MaximumAlignment = 1ULL << 29;
+
 bool PointersAnalyzer::runOnModule(Module& M) {
 
   for(Function &F : M.functions()) {
-    // Masked intrinsics need the 4-arg signature for ppu-llc,
-    // handled separately by downgradeMaskedIntrinsics().
+    // LLVM 13 masked signatures also need typed addresses and payloads,
+    // handled separately by processMaskedIntrinsics().
     if (isMaskedIntrinsic(F.getIntrinsicID()))
       continue;
     FunctionMap[&F] = false;
@@ -230,7 +239,7 @@ bool PointersAnalyzer::runOnModule(Module& M) {
 
   processFunctions(M);
 
-  Changed |= downgradeMaskedIntrinsics(M);
+  processMaskedIntrinsics(M);
 
   processIdentifiedStructTypes(M);
 
@@ -624,14 +633,14 @@ void PointersAnalyzer::processConstantExpression(ConstantExpr *CE,
     if(SEPtrTy == SrcPtr->getType()) {
       //create new GEP constant expression
       // New GEP returns typed pointer
-      Constant *NewGEP =
-            ConstantExpr::getInBoundsGetElementPtr(SETy, SrcPtr, Idx, true, true);
+      Constant *NewGEP = ConstantExpr::getGetElementPtr(
+          SETy, SrcPtr, Idx, GEP->isInBounds(), std::nullopt, nullptr, true);
       ConstantExpMap[CE] = NewGEP;
     } else {
       //create bitcast and new GEP constant expression
       Constant *PreCast = ConstantExpr::getBitCast(SrcPtr, SEPtrTy);
-      Constant *NewGEP =
-            ConstantExpr::getInBoundsGetElementPtr(SETy, PreCast, Idx, true, true);
+      Constant *NewGEP = ConstantExpr::getGetElementPtr(
+          SETy, PreCast, Idx, GEP->isInBounds(), std::nullopt, nullptr, true);
       ConstantExpMap[CE] = NewGEP;
     }
   } else if(auto * BC = dyn_cast<BitCastOperator>(CE)) {
@@ -679,15 +688,11 @@ void PointersAnalyzer::processConstantExpression(ConstantExpr *CE,
     Constant *NewPTI = ConstantExpr::getPtrToInt(dyn_cast<Constant>(NewOpnd), PTI->getType());
     ConstantExpMap[CE] = NewPTI;
   } else if (CE->getOpcode() == Instruction::IntToPtr) {
-    auto *ITP = dyn_cast<IntToPtrInst>(CE->getAsInstruction());
-    // visitIntToPtrInst(*ITP);
-    IRBuilder<> B(CE->getContext());
-    Type *PtrType = ITP->getDestTy();
+    Type *PtrType = CE->getType();
     Type *NewPtrType = processType(PtrType);
     Constant *NewITP = CE;
     if (PtrType != NewPtrType)
-      NewITP = ConstantExpr::getIntToPtr(dyn_cast<Constant>(ITP->getOperand(0)),
-                                         NewPtrType);
+      NewITP = ConstantExpr::getIntToPtr(CE->getOperand(0), NewPtrType);
     ConstantExpMap[CE] = NewITP;
   } else {
     ConstantExpMap[CE] = CE;
@@ -704,21 +709,18 @@ void PointersAnalyzer::processArray(Value* AVal, ArrayType* NewTy) {
     NewTy = dyn_cast<ArrayType>(processType(ATy));
   }
   if(ConstantArray *CAY = dyn_cast<ConstantArray>(AVal)) {
-    auto *ETy = CAY->getType()->getElementType();
     IRBuilder<> B(Ctx);
-    if(isContainOpaquePointers(ETy)) {
-      SmallVector<Constant *, 8> Opnds;
-      for(unsigned Idx = 0; Idx < CAY->getNumOperands(); Idx++) {
-        auto* NewOpnd = processConstant(CAY->getOperand(Idx));
-        // for cases that function type should be cast to i8* for fitting different function types
-        if(NewOpnd->getType() != NewTy->getElementType()) {
-          NewOpnd = dyn_cast<Constant>(createCast(B, NewOpnd, NewTy->getElementType()));
-        }
-        Opnds.push_back(NewOpnd);
-      }
-      auto* NewArray = ConstantArray::get(NewTy, Opnds);
-      AggregateMap.insert(std::make_pair(AVal, NewArray));
+    SmallVector<Constant *, 8> Opnds;
+    bool Changed = NewTy != CAY->getType();
+    for (unsigned Idx = 0; Idx < CAY->getNumOperands(); ++Idx) {
+      Constant *OldOpnd = CAY->getOperand(Idx);
+      Constant *NewOpnd = processConstant(OldOpnd);
+      if (NewOpnd->getType() != NewTy->getElementType())
+        NewOpnd = cast<Constant>(createCast(B, NewOpnd, NewTy->getElementType()));
+      Changed |= NewOpnd != OldOpnd;
+      Opnds.push_back(NewOpnd);
     }
+    AggregateMap[AVal] = Changed ? ConstantArray::get(NewTy, Opnds) : CAY;
   } else {
     report_fatal_error("Need to implement array");
   }
@@ -733,6 +735,16 @@ Constant* PointersAnalyzer::processConstant(Constant* CVal) {
   if(auto *CAY = dyn_cast<ConstantArray>(CVal)) {
     processArray(CAY);
     return dyn_cast<Constant>(AggregateMap[CAY]);
+  } else if (auto *CV = dyn_cast<ConstantVector>(CVal)) {
+    auto *NewTy = cast<VectorType>(processType(CV->getType()));
+    SmallVector<Constant *, 8> Elements;
+    for (const Use &Input : CV->operands()) {
+      Constant *Element = processConstant(cast<Constant>(Input.get()));
+      if (Element->getType() != NewTy->getElementType())
+        Element = ConstantExpr::getBitCast(Element, NewTy->getElementType());
+      Elements.push_back(Element);
+    }
+    return ConstantVector::get(Elements);
   } else if (auto *CST = dyn_cast<ConstantStruct>(CVal)) {
     processStructure(CST);
     return dyn_cast<Constant>(AggregateMap[CST]);
@@ -1056,7 +1068,8 @@ void PointersAnalyzer::visitAllocaInst(AllocaInst &I) {
     Type* AllocTy = I.getAllocatedType();
     Type* NewTy = processType(AllocTy);
     Type *RetTy = PointerType::get(NewTy, I.getAddressSpace(), true);
-    Value *NewAlloc = B.CreateAlloca(NewTy, I.getAddressSpace(), I.getArraySize());
+    AllocaInst *NewAlloc = B.CreateAlloca(NewTy, I.getAddressSpace(), I.getArraySize());
+    NewAlloc->setAlignment(I.getAlign());
     NewAlloc->mutateType(RetTy);
     Value* TransTemp = processPtr(B, NewAlloc, I.getType());
     I.replaceAllUsesWith(TransTemp);
@@ -1065,7 +1078,8 @@ void PointersAnalyzer::visitAllocaInst(AllocaInst &I) {
     Type *DataTy = I.getAllocatedType();
     Type *DataPtrTy = PointerType::get(DataTy, I.getAddressSpace(), true);
     IRBuilder<> B(&I);
-    Value *NewAlloc = B.CreateAlloca(I.getAllocatedType(), I.getAddressSpace(), I.getArraySize());
+    AllocaInst *NewAlloc = B.CreateAlloca(I.getAllocatedType(), I.getAddressSpace(), I.getArraySize());
+    NewAlloc->setAlignment(I.getAlign());
     NewAlloc->mutateType(DataPtrTy);
     Value *TransTemp = B.CreateBitCast(NewAlloc, I.getType());
     I.replaceAllUsesWith(TransTemp);
@@ -1854,6 +1868,26 @@ static Type *getPPUIntrinsicPtrParamType(Function *F, unsigned Idx,
   return PointerType::get(ElemTy, ParamTy->getPointerAddressSpace(), true);
 }
 
+void PointersAnalyzer::processOperandBundles(
+    IRBuilder<> &Builder, CallBase &Call,
+    SmallVectorImpl<OperandBundleDef> &Bundles) {
+  for (unsigned Idx = 0; Idx < Call.getNumOperandBundles(); ++Idx) {
+    OperandBundleUse Bundle = Call.getOperandBundleAt(Idx);
+    SmallVector<Value *, 4> Inputs;
+    for (const Use &Input : Bundle.Inputs) {
+      if (Bundle.getTagID() == LLVMContext::OB_clang_arc_attachedcall) {
+        // Attached calls require a Function, not a cast to a data pointer.
+        if (auto *Fn = dyn_cast<Function>(Input.get()->stripPointerCasts())) {
+          Inputs.push_back(processConstant(Fn));
+          continue;
+        }
+      }
+      Inputs.push_back(processOpaqueOperand(Builder, Input.get()));
+    }
+    Bundles.emplace_back(Bundle.getTagName().str(), Inputs);
+  }
+}
+
 bool PointersAnalyzer::processFunctionArguments(Function *&F) {
   IRBuilder<> B(F->getContext());
   FunctionType *FuncTy = F->getFunctionType();
@@ -1867,6 +1901,9 @@ bool PointersAnalyzer::processFunctionArguments(Function *&F) {
 
   for (unsigned Idx = 0; Idx < FuncTy->getNumParams(); Idx++) {
     Type *ParamTy = FuncTy->getParamType(Idx);
+    if (MaybeAlign Alignment = F->getParamAlign(Idx))
+      if (Alignment->value() > LLVM13MaximumAlignment)
+        report_fatal_error("pointer parameter alignment exceeds LLVM 13 limit");
     if (F->hasParamAttribute(Idx, Attribute::ByVal)) {
       LLVM_DEBUG(llvm::dbgs() << "param No." << Idx << " has ByVal\n";);
       Attribute ByValAttr = F->getParamAttribute(Idx, Attribute::ByVal);
@@ -2010,26 +2047,46 @@ bool PointersAnalyzer::processFunctionArguments(Function *&F) {
           );
 
           SmallVector<OperandBundleDef, 1> OpBundles;
-          CI->getOperandBundlesAsDefs(OpBundles);
+          if (RebuildCall) {
+            processOperandBundles(B, *CI, OpBundles);
+          } else {
+            CI->getOperandBundlesAsDefs(OpBundles);
+          }
 
           if(RebuildCall) {
             // used as called function
+            const bool PreserveCallInfo = CI->getNumOperandBundles() != 0 ||
+                                          CI->getIntrinsicID() == Intrinsic::assume;
             CallBase *NewCI = nullptr;
             if (InvokeInst *II = dyn_cast<InvokeInst>(CI)) {
               NewCI = InvokeInst::Create(NewFn, II->getNormalDest(), II->getUnwindDest(),
                                         ArgList, OpBundles, "", CI);
             } else if (CallInst *CIT = dyn_cast<CallInst>(CI)) {
               NewCI = CallInst::Create(NewFn, ArgList, OpBundles, "", CI);
-              cast<CallInst>(NewCI)->setTailCallKind(
-                  cast<CallInst>(NewCI)->getTailCallKind());
+              if (PreserveCallInfo || CIT->isMustTailCall() ||
+                  CIT->getTailCallKind() == CallInst::TCK_NoTail)
+                cast<CallInst>(NewCI)->setTailCallKind(CIT->getTailCallKind());
             } else {
               report_fatal_error("unhandled call base");
             }
             NewCI->setCallingConv(CI->getCallingConv());
             NewCI->setAttributes(CI->getAttributes());
-            NewCI->copyMetadata(*CI, {LLVMContext::MD_prof, LLVMContext::MD_dbg});
+            if (PreserveCallInfo)
+              NewCI->copyMetadata(*CI);
+            else
+              NewCI->copyMetadata(*CI, {LLVMContext::MD_prof, LLVMContext::MD_dbg,
+                                       LLVMContext::MD_nosanitize});
 
-            if(RetChange) {
+            // Return musttail results directly to avoid aggregate bridging
+            // instructions back to the old type.
+            auto *TailCall = dyn_cast<CallInst>(CI);
+            auto *Return = CI->hasOneUse()
+                               ? dyn_cast<ReturnInst>(*CI->user_begin())
+                               : nullptr;
+            if (RetChange && TailCall && TailCall->isMustTailCall() && Return &&
+                Return->getFunction()->getReturnType() == NewCI->getType()) {
+              Return->setOperand(0, NewCI);
+            } else if(RetChange) {
               Value* TransTemp;
               if(CI->getType()->isAggregateType()) {
                 TransTemp = B.CreateIntrinsic(Intrinsic::fake_cast,
@@ -2284,6 +2341,178 @@ void PointersAnalyzer::processFunctions(Module& M) {
     }
   }
 }
+
+static AttributeList maskedAttributes(LLVMContext &Ctx, AttributeList Old,
+                                      unsigned AlignIdx) {
+  SmallVector<AttributeSet, 4> Params;
+  for (unsigned I = 0; I < 4; ++I) {
+    if (I == AlignIdx)
+      Params.push_back(AttributeSet());
+    else {
+      AttributeSet Attributes = Old.getParamAttrs(I - (I > AlignIdx));
+      // The parser may attach the four-argument immarg property to the old mask.
+      if (I == AlignIdx + 1)
+        Attributes = Attributes.removeAttribute(Ctx, Attribute::ImmArg);
+      Params.push_back(Attributes);
+    }
+  }
+  return AttributeList::get(Ctx, Old.getFnAttrs(), Old.getRetAttrs(), Params);
+}
+
+static AttributeList maskedCallAttributes(LLVMContext &Ctx, AttributeList Call,
+                                         AttributeList Decl,
+                                         AttributeList Defaults,
+                                         unsigned ArgCount,
+                                         bool SkipAlignment) {
+  for (unsigned I = 0; I < ArgCount; ++I) {
+    AttrBuilder Params(Ctx, Decl.getParamAttrs(I));
+    Params.remove(AttributeMask(Defaults.getParamAttrs(I)));
+    if (SkipAlignment)
+      Params.removeAttribute(Attribute::Alignment);
+    MaybeAlign DeclAlign = Params.getAlignment();
+    MaybeAlign CallAlign = Call.getParamAlignment(I);
+    Params.merge(AttrBuilder(Ctx, Call.getParamAttrs(I)));
+    if (DeclAlign && (!CallAlign || *DeclAlign > *CallAlign))
+      Params.addAlignmentAttr(DeclAlign);
+    for (Attribute::AttrKind Kind : {Attribute::Dereferenceable,
+                                    Attribute::DereferenceableOrNull}) {
+      Attribute Attr = Decl.getParamAttr(I, Kind);
+      if (Attr.isValid() && Attr.getValueAsInt() >
+                                Params.getRawIntAttr(Kind).value_or(0))
+        Params.addAttribute(Attr);
+    }
+    Call = Call.addParamAttributes(Ctx, I, Params);
+  }
+  return Call;
+}
+
+bool PointersAnalyzer::processMaskedIntrinsics(Module &M) {
+  SmallVector<Function *, 8> DeclsToUpgrade;
+  for (Function &F : M)
+    if (F.isDeclaration() && isMaskedIntrinsic(F.getIntrinsicID()) &&
+        F.arg_size() == 3)
+      DeclsToUpgrade.push_back(&F);
+
+  for (Function *OldFn : DeclsToUpgrade) {
+    const Intrinsic::ID IID = OldFn->getIntrinsicID();
+    const bool IsLoad = IID == Intrinsic::masked_load ||
+                        IID == Intrinsic::masked_gather;
+    const bool IsGather = IID == Intrinsic::masked_gather ||
+                          IID == Intrinsic::masked_scatter;
+    const unsigned PtrIdx = IsLoad ? 0 : 1;
+    const unsigned AlignIdx = PtrIdx + 1;
+    Type *ValueTy = processType(IsLoad ? OldFn->getReturnType()
+                                      : OldFn->getArg(0)->getType());
+    Type *OldPtrTy = OldFn->getArg(PtrIdx)->getType();
+    const unsigned AddressSpace = OldPtrTy->getScalarType()->getPointerAddressSpace();
+    Type *PtrTy = PointerType::get(
+        IsGather ? cast<VectorType>(ValueTy)->getElementType() : ValueTy,
+        AddressSpace, /*ReserveType=*/true);
+    if (IsGather)
+      PtrTy = VectorType::get(PtrTy, cast<VectorType>(OldPtrTy)->getElementCount());
+
+    SmallVector<Type *, 4> Params;
+    for (unsigned I = 0; I < 3; ++I) {
+      if (I == AlignIdx)
+        Params.push_back(Type::getInt32Ty(M.getContext()));
+      Params.push_back(I == PtrIdx ? PtrTy
+                                   : processType(OldFn->getArg(I)->getType()));
+    }
+    FunctionType *NewFTy =
+        FunctionType::get(processType(OldFn->getReturnType()), Params, false);
+    std::string Name = Intrinsic::getName(IID, {ValueTy, PtrTy}, &M, NewFTy);
+    OldFn->setName(OldFn->getName() + ".old");
+    Function *NewFn = M.getFunction(Name);
+    if (NewFn && NewFn->getFunctionType() != NewFTy)
+      report_fatal_error("incompatible masked intrinsic declaration");
+    AttributeList Defaults = Intrinsic::getAttributes(M.getContext(), IID);
+    AttributeList NewAttrs =
+        maskedAttributes(M.getContext(), Defaults, AlignIdx)
+            .addParamAttribute(M.getContext(), AlignIdx, Attribute::ImmArg);
+    if (NewFn) {
+      for (User *U : NewFn->users())
+        if (auto *Call = dyn_cast<CallBase>(U))
+          if (Call->getCalledFunction() == NewFn)
+            Call->setAttributes(maskedCallAttributes(
+                M.getContext(), Call->getAttributes(), NewFn->getAttributes(),
+                NewAttrs, 4, /*SkipAlignment=*/false));
+    } else {
+      NewFn = Function::Create(NewFTy, OldFn->getLinkage(),
+                               OldFn->getAddressSpace(), /*ReserveType=*/true,
+                               Name, &M);
+    }
+    NewFn->setAttributes(NewAttrs);
+
+    OldFn->removeDeadConstantUsers();
+    while (!OldFn->use_empty()) {
+      auto *Call = dyn_cast<CallInst>(*OldFn->user_begin());
+      if (!Call)
+        report_fatal_error("masked intrinsic must have direct call users: "
+                           "unsupported non-call user");
+      if (Call->getCalledFunction() != OldFn)
+        report_fatal_error("masked intrinsic must have direct call users: "
+                           "call signature or callee does not match declaration");
+      IRBuilder<> Builder(Call);
+      Value *Pointer = Call->getArgOperand(PtrIdx);
+      Value *Typed = processOpaqueOperand(Builder, Pointer, PtrTy);
+      if (Typed->getType() != PtrTy)
+        Typed = createCast(Builder, Typed, PtrTy);
+      // A missing attribute proves only byte alignment, not element alignment.
+      MaybeAlign Known = Call->getParamAlign(PtrIdx);
+      if (MaybeAlign DeclAlign = OldFn->getParamAlign(PtrIdx))
+        if (!Known || *DeclAlign > *Known)
+          Known = DeclAlign;
+      if (!Known && Pointer->getType()->isPointerTy())
+        Known = getKnownAlignment(Pointer, M.getDataLayout(), Call);
+      if (Known && Known->value() > LLVM13MaximumAlignment)
+        report_fatal_error("masked intrinsic alignment exceeds LLVM 13 limit");
+      Value *Alignment = ConstantInt::get(Type::getInt32Ty(M.getContext()),
+                                         Known ? Known->value() : 1);
+      SmallVector<Value *, 4> Args;
+      for (unsigned I = 0; I < 3; ++I) {
+        if (I == AlignIdx)
+          Args.push_back(Alignment);
+        Value *Arg = Call->getArgOperand(I);
+        if (I == PtrIdx)
+          Arg = Typed;
+        else
+          Arg = processOpaqueOperand(
+              Builder, Arg, processType(OldFn->getArg(I)->getType()));
+        Args.push_back(Arg);
+      }
+      // Preserve bundle order and type pointer and aggregate inputs.
+      SmallVector<OperandBundleDef, 2> Bundles;
+      processOperandBundles(Builder, *Call, Bundles);
+      CallInst *NewCall = CallInst::Create(NewFTy, NewFn, Args, Bundles, "", Call);
+      AttributeList CallAttrs = maskedCallAttributes(
+          M.getContext(), Call->getAttributes(), OldFn->getAttributes(), Defaults,
+          3, /*SkipAlignment=*/true);
+      if (IsGather)
+        CallAttrs = CallAttrs.removeParamAttribute(M.getContext(), PtrIdx,
+                                                  Attribute::Alignment);
+      NewCall->setAttributes(maskedAttributes(M.getContext(), CallAttrs, AlignIdx));
+      NewCall->setCallingConv(Call->getCallingConv());
+      NewCall->setTailCallKind(Call->getTailCallKind());
+      NewCall->copyIRFlags(Call);
+      NewCall->copyMetadata(*Call);
+      for (const Use &Operand : NewCall->operands())
+        if (!isa<GlobalAlias>(Operand.get()) &&
+            isContainOpaquePointers(Operand->getType()))
+          report_fatal_error("converted masked intrinsic contains opaque pointer");
+      if (IsLoad) {
+        Value *Result = NewCall;
+        if (NewCall->getType() != Call->getType())
+          Result = createCast(Builder, NewCall, Call->getType());
+        Call->replaceAllUsesWith(Result);
+      }
+      Call->eraseFromParent();
+    }
+    OldFn->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
+
 
 #define DEBUG_TYPE "verify-pointers"
 

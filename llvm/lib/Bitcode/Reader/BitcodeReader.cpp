@@ -6719,6 +6719,23 @@ Error BitcodeReader::materializeModule() {
   }
   UpgradedIntrinsics.clear();
 
+  // Three-argument masked upgrades need all users; do not merge attributes
+  // prematurely in globalCleanup.
+  for (Function &F : make_early_inc_range(*TheModule)) {
+    if (F.arg_size() != 3)
+      continue;
+    switch (F.getIntrinsicID()) {
+    case Intrinsic::masked_load:
+    case Intrinsic::masked_store:
+    case Intrinsic::masked_gather:
+    case Intrinsic::masked_scatter:
+      UpgradeCallsToIntrinsic(&F);
+      break;
+    default:
+      break;
+    }
+  }
+
   UpgradeDebugInfo(*TheModule);
 
   UpgradeModuleFlags(*TheModule);
