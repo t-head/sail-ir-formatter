@@ -1009,7 +1009,7 @@ static bool UpgradeIntrinsicFunction1(Function *F, Function *&NewFn) {
   case 'm': {
     if (Name.startswith("masked.load.")) {
       Type *Tys[] = { F->getReturnType(), F->arg_begin()->getType() };
-      if (F->getName() !=
+      if (F->arg_size() == 3 && F->getName() !=
           Intrinsic::getName(Intrinsic::masked_load, Tys, F->getParent())) {
         rename(F);
         NewFn = Intrinsic::getDeclaration(F->getParent(),
@@ -1021,7 +1021,7 @@ static bool UpgradeIntrinsicFunction1(Function *F, Function *&NewFn) {
     if (Name.startswith("masked.store.")) {
       auto Args = F->getFunctionType()->params();
       Type *Tys[] = { Args[0], Args[1] };
-      if (F->getName() !=
+      if (F->arg_size() == 3 && F->getName() !=
           Intrinsic::getName(Intrinsic::masked_store, Tys, F->getParent())) {
         rename(F);
         NewFn = Intrinsic::getDeclaration(F->getParent(),
@@ -1034,7 +1034,7 @@ static bool UpgradeIntrinsicFunction1(Function *F, Function *&NewFn) {
     // to the new overload which includes an address space
     if (Name.startswith("masked.gather.")) {
       Type *Tys[] = {F->getReturnType(), F->arg_begin()->getType()};
-      if (F->getName() !=
+      if (F->arg_size() == 3 && F->getName() !=
           Intrinsic::getName(Intrinsic::masked_gather, Tys, F->getParent())) {
         rename(F);
         NewFn = Intrinsic::getDeclaration(F->getParent(),
@@ -1045,7 +1045,7 @@ static bool UpgradeIntrinsicFunction1(Function *F, Function *&NewFn) {
     if (Name.startswith("masked.scatter.")) {
       auto Args = F->getFunctionType()->params();
       Type *Tys[] = {Args[0], Args[1]};
-      if (F->getName() !=
+      if (F->arg_size() == 3 && F->getName() !=
           Intrinsic::getName(Intrinsic::masked_scatter, Tys, F->getParent())) {
         rename(F);
         NewFn = Intrinsic::getDeclaration(F->getParent(),
@@ -1254,6 +1254,12 @@ static bool UpgradeIntrinsicFunction1(Function *F, Function *&NewFn) {
 
 bool llvm::UpgradeIntrinsicFunction(Function *F, Function *&NewFn) {
   NewFn = nullptr;
+  Intrinsic::ID OldID = F->getIntrinsicID();
+  const bool IsMasked = OldID == Intrinsic::masked_load ||
+                        OldID == Intrinsic::masked_store ||
+                        OldID == Intrinsic::masked_gather ||
+                        OldID == Intrinsic::masked_scatter;
+  AttributeList OldAttrs = F->getAttributes();
   bool Upgraded = UpgradeIntrinsicFunction1(F, NewFn);
   assert(F != NewFn && "Intrinsic function upgraded to the same function");
 
@@ -1262,6 +1268,10 @@ bool llvm::UpgradeIntrinsicFunction(Function *F, Function *&NewFn) {
     F = NewFn;
   if (Intrinsic::ID id = F->getIntrinsicID())
     F->setAttributes(Intrinsic::getAttributes(F->getContext(), id));
+  if (IsMasked)
+    for (unsigned I = 0; I < F->arg_size(); ++I)
+      for (Attribute Attr : OldAttrs.getParamAttrs(I))
+        F->addParamAttr(I, Attr);
   return Upgraded;
 }
 
@@ -4441,7 +4451,14 @@ void llvm::UpgradeIntrinsicCall(CallBase *CI, Function *NewFn) {
   case Intrinsic::masked_gather:
   case Intrinsic::masked_scatter: {
     SmallVector<Value *, 4> Args(CI->args());
-    NewCall = Builder.CreateCall(NewFn, Args);
+    SmallVector<OperandBundleDef, 2> Bundles;
+    CI->getOperandBundlesAsDefs(Bundles);
+    NewCall = Builder.CreateCall(CI->getFunctionType(), NewFn, Args, Bundles);
+    NewCall->setAttributes(CI->getAttributes());
+    NewCall->setCallingConv(CI->getCallingConv());
+    if (auto *Call = dyn_cast<CallInst>(CI))
+      NewCall->setTailCallKind(Call->getTailCallKind());
+    NewCall->copyIRFlags(CI);
     NewCall->copyMetadata(*CI);
     break;
   }
