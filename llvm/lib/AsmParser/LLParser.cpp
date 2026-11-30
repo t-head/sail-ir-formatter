@@ -1475,7 +1475,7 @@ bool LLParser::parseEnumAttribute(Attribute::AttrKind Attr, AttrBuilder &B,
   case Attribute::NoFPClass: {
     if (FPClassTest NoFPClass =
             static_cast<FPClassTest>(parseNoFPClassAttr())) {
-      B.addNoFPClassAttr(NoFPClass);
+      //B.addNoFPClassAttr(NoFPClass);
       return false;
     }
 
