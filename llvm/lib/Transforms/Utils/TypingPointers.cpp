@@ -1757,6 +1757,82 @@ Type* PointersAnalyzer::processType(Type* Ty) {
   }
 }
 
+// PPU intrinsics with LLVMQualPointerType params (pointee absent from the
+// mangled name) require exact pointee types; the default i8* fails the backend
+// verifier.
+static Type *getPPUFixedPtrParamType(StringRef Name, unsigned Idx,
+                                     Type *ParamTy) {
+  if (!ParamTy->isPointerTy() || !Name.consume_front("llvm.ppu."))
+    return nullptr;
+  // Predicated variants share the non-pred signatures.
+  Name.consume_front("tix.pred.");
+
+  LLVMContext &Ctx = ParamTy->getContext();
+  Type *ElemTy = nullptr;
+
+  // Decode a ".b<bits>[x<count>]" name token into iN or <count x iN>.
+  auto WidthType = [&]() -> Type * {
+    SmallVector<StringRef, 16> Tokens;
+    Name.split(Tokens, '.');
+    for (StringRef Tok : Tokens) {
+      if (!Tok.consume_front("b"))
+        continue;
+      unsigned Bits = 0, Count = 1;
+      StringRef BitsStr = Tok;
+      if (size_t XPos = Tok.find('x'); XPos != StringRef::npos) {
+        BitsStr = Tok.substr(0, XPos);
+        if (Tok.substr(XPos + 1).getAsInteger(10, Count))
+          continue;
+      }
+      if (BitsStr.getAsInteger(10, Bits) || Bits == 0 || Bits % 8 != 0)
+        continue;
+      Type *ScalarTy = Type::getIntNTy(Ctx, Bits);
+      return Count > 1 ? FixedVectorType::get(ScalarTy, Count) : ScalarTy;
+    }
+    return nullptr;
+  };
+
+  if (Name.starts_with("remote.load.bulk")) {
+    if (Idx == 0)
+      ElemTy = WidthType();
+  } else if (Name.starts_with("remote.store.bulk")) {
+    if (Idx == 1)
+      ElemTy = WidthType();
+  } else if (Name.starts_with("remote.signal.add.u32")) {
+    if (Idx == 1)
+      ElemTy = Type::getInt32Ty(Ctx);
+  } else if (Name.starts_with("tsm.cast")) {
+    if (Idx == 0)
+      ElemTy = Name.ends_with(".i64") ? Type::getInt64Ty(Ctx)
+                                      : Type::getInt32Ty(Ctx);
+  } else if (Name == "tsm.load.mbar") {
+    if (Idx == 0)
+      ElemTy = Type::getInt32Ty(Ctx);
+  } else if (Name.starts_with("tsm.mbar.")) {
+    // arrive*: (ptr, i1, i1); arv*/atc/stc: (i32, ptr, i1, i1)
+    unsigned PtrIdx = Name.starts_with("tsm.mbar.arrive") ? 0 : 1;
+    if (Idx == PtrIdx)
+      ElemTy = Type::getInt64Ty(Ctx);
+  } else if (Name == "acp.commit.mbar") {
+    if (Idx == 0)
+      ElemTy = Type::getInt64Ty(Ctx);
+  } else if (Name.starts_with("vmem.aiu.ld.tsm.")) {
+    if (Idx == 0)
+      ElemTy = Type::getInt32Ty(Ctx);
+  } else if (Name.starts_with("vmem.conv.ld.tsm.")) {
+    if (Idx <= 1)
+      ElemTy = Type::getInt32Ty(Ctx);
+  } else if (Name.starts_with("vmem.ld.tsm.") ||
+             Name.starts_with("vmem.pred.ld.tsm.")) {
+    if (Idx <= 1)
+      ElemTy = WidthType();
+  }
+
+  if (!ElemTy)
+    return nullptr;
+  return PointerType::get(ElemTy, ParamTy->getPointerAddressSpace(), true);
+}
+
 bool PointersAnalyzer::processFunctionArguments(Function *&F) {
   IRBuilder<> B(F->getContext());
   FunctionType *FuncTy = F->getFunctionType();
@@ -1776,6 +1852,9 @@ bool PointersAnalyzer::processFunctionArguments(Function *&F) {
       Type *ByValType = ByValAttr.getValueAsType();
       Type *NewPtrTy = PointerType::get(ByValType, ParamTy->getPointerAddressSpace(), true);
       ParamsTys.push_back(NewPtrTy);
+    } else if (Type *FixedPtrTy =
+                   getPPUFixedPtrParamType(F->getName(), Idx, ParamTy)) {
+      ParamsTys.push_back(FixedPtrTy);
     } else if (isContainOpaquePointers(ParamTy)) {
       Type *NewTy = processType(ParamTy);
       ParamsTys.push_back(NewTy);
@@ -1884,10 +1963,17 @@ bool PointersAnalyzer::processFunctionArguments(Function *&F) {
               Arg->replaceAllUsesWith(NewArg);
             }
             if (RebuildCall) {
-              if (Idx < ParamsTys.size())
+              if (Idx < ParamsTys.size()) {
                 Arg = processOpaqueOperand(B, Arg, ParamsTys[Idx]);
-              else
+                // The operand may already be typed (e.g. i8*) if its defining
+                // function was processed first; match the new param type.
+                if (Arg->getType() != ParamsTys[Idx] &&
+                    Arg->getType()->isPointerTy() &&
+                    ParamsTys[Idx]->isPointerTy())
+                  Arg = B.CreateBitCast(Arg, ParamsTys[Idx]);
+              } else {
                 Arg = processOpaqueOperand(B, Arg);
+              }
               ArgList.push_back(Arg);
             }
           }
