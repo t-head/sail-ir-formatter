@@ -11,6 +11,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -1757,6 +1758,109 @@ Type* PointersAnalyzer::processType(Type* Ty) {
   }
 }
 
+static Type *getPPUIntrinsicPtrParamType(Function *F, unsigned Idx,
+                                         Type *ParamTy) {
+  if (!ParamTy->isPointerTy())
+    return nullptr;
+  StringRef Name = F->getName();
+  if (!Name.consume_front("llvm.ppu."))
+    return nullptr;
+  // Predicated variants share the non-pred signatures.
+  Name.consume_front("tix.pred.");
+
+  enum class Family {
+    None,
+    LoadOrCast, // remote.load.bulk.*, tsm.cast*: Idx0, pointee = return type
+    StoreBulk,  // remote.store.bulk.*: Idx1, pointee = param0 (trcp -> i8)
+    Signal,     // remote.signal.add.u32*: Idx1, i32
+    LoadMbar,   // tsm.load.mbar: Idx0, i32
+    Mbar,       // tsm.mbar.*: arrive -> Idx0 else Idx1, i64
+    AcpCommit,  // acp.commit.mbar: Idx0, i64
+    Aiu,        // vmem.aiu.ld.tsm.*: Idx0, i32
+    Conv,       // vmem.conv.ld.tsm.*: Idx0/1, i32
+    VmemLd,     // vmem.ld.tsm.*, vmem.pred.ld.tsm.*: Idx0/1, .b<bits> suffix
+  };
+  auto Fam = StringSwitch<Family>(Name)
+                 .StartsWith("remote.load.bulk", Family::LoadOrCast)
+                 .StartsWith("tsm.cast", Family::LoadOrCast)
+                 .StartsWith("remote.store.bulk", Family::StoreBulk)
+                 .StartsWith("remote.signal.add.u32", Family::Signal)
+                 .Case("tsm.load.mbar", Family::LoadMbar)
+                 .StartsWith("tsm.mbar.", Family::Mbar)
+                 .Case("acp.commit.mbar", Family::AcpCommit)
+                 .StartsWith("vmem.aiu.ld.tsm.", Family::Aiu)
+                 .StartsWith("vmem.conv.ld.tsm.", Family::Conv)
+                 .StartsWith("vmem.ld.tsm.", Family::VmemLd)
+                 .StartsWith("vmem.pred.ld.tsm.", Family::VmemLd)
+                 .Default(Family::None);
+
+  LLVMContext &Ctx = ParamTy->getContext();
+  Type *ElemTy = nullptr;
+  switch (Fam) {
+  case Family::None:
+    return nullptr;
+  case Family::LoadOrCast:
+    if (Idx == 0)
+      ElemTy = F->getReturnType();
+    break;
+  case Family::StoreBulk:
+    if (Idx == 1)
+      ElemTy = Name.starts_with("remote.store.bulk.trcp")
+                   ? Type::getInt8Ty(Ctx)
+                   : F->getFunctionType()->getParamType(0);
+    break;
+  case Family::Signal:
+    if (Idx == 1)
+      ElemTy = Type::getInt32Ty(Ctx);
+    break;
+  case Family::LoadMbar:
+    if (Idx == 0)
+      ElemTy = Type::getInt32Ty(Ctx);
+    break;
+  case Family::Mbar: {
+    unsigned PtrIdx = Name.starts_with("tsm.mbar.arrive") ? 0 : 1;
+    if (Idx == PtrIdx)
+      ElemTy = Type::getInt64Ty(Ctx);
+    break;
+  }
+  case Family::AcpCommit:
+    if (Idx == 0)
+      ElemTy = Type::getInt64Ty(Ctx);
+    break;
+  case Family::Aiu:
+    if (Idx == 0)
+      ElemTy = Type::getInt32Ty(Ctx);
+    break;
+  case Family::Conv:
+    if (Idx <= 1)
+      ElemTy = Type::getInt32Ty(Ctx);
+    break;
+  case Family::VmemLd:
+    // Void with two matching pointers: the .b<bits>[x<count>] suffix is the
+    // only pointee signal, shared by src and dst.
+    if (Idx <= 1) {
+      SmallVector<StringRef, 16> Tokens;
+      Name.split(Tokens, '.');
+      for (StringRef Tok : Tokens) {
+        ElemTy = StringSwitch<Type *>(Tok)
+                     .Case("b8", Type::getInt8Ty(Ctx))
+                     .Case("b16", Type::getInt16Ty(Ctx))
+                     .Case("b32", Type::getInt32Ty(Ctx))
+                     .Case("b32x2", FixedVectorType::get(Type::getInt32Ty(Ctx), 2))
+                     .Case("b32x4", FixedVectorType::get(Type::getInt32Ty(Ctx), 4))
+                     .Default(nullptr);
+        if (ElemTy)
+          break;
+      }
+    }
+    break;
+  }
+
+  if (!ElemTy)
+    return nullptr;
+  return PointerType::get(ElemTy, ParamTy->getPointerAddressSpace(), true);
+}
+
 bool PointersAnalyzer::processFunctionArguments(Function *&F) {
   IRBuilder<> B(F->getContext());
   FunctionType *FuncTy = F->getFunctionType();
@@ -1776,6 +1880,9 @@ bool PointersAnalyzer::processFunctionArguments(Function *&F) {
       Type *ByValType = ByValAttr.getValueAsType();
       Type *NewPtrTy = PointerType::get(ByValType, ParamTy->getPointerAddressSpace(), true);
       ParamsTys.push_back(NewPtrTy);
+    } else if (Type *IntrinsicPtrTy =
+                   getPPUIntrinsicPtrParamType(F, Idx, ParamTy)) {
+      ParamsTys.push_back(IntrinsicPtrTy);
     } else if (isContainOpaquePointers(ParamTy)) {
       Type *NewTy = processType(ParamTy);
       ParamsTys.push_back(NewTy);
@@ -1884,10 +1991,17 @@ bool PointersAnalyzer::processFunctionArguments(Function *&F) {
               Arg->replaceAllUsesWith(NewArg);
             }
             if (RebuildCall) {
-              if (Idx < ParamsTys.size())
+              if (Idx < ParamsTys.size()) {
                 Arg = processOpaqueOperand(B, Arg, ParamsTys[Idx]);
-              else
+                // The operand may already be typed (e.g. i8*) if its defining
+                // function was processed first; match the new param type.
+                if (Arg->getType() != ParamsTys[Idx] &&
+                    Arg->getType()->isPointerTy() &&
+                    ParamsTys[Idx]->isPointerTy())
+                  Arg = B.CreateBitCast(Arg, ParamsTys[Idx]);
+              } else {
                 Arg = processOpaqueOperand(B, Arg);
+              }
               ArgList.push_back(Arg);
             }
           }
