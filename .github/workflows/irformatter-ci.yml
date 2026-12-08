@@ -68,8 +68,10 @@ jobs:
           nproc_per_node: 1
           node_selector: "board-type=${{ env.BOARD_TYPE }}"
           namespace: ppu-sched
-          # host /wl_nas -> pod /mnt/wl_nas; the runner reads results back from /wl_nas
-          host_volumes: /nas_aisw:/nas_aisw,/wl_nas:/mnt/wl_nas
+          # NAS roots are mounted read-only by cluster-run policy; the result
+          # hand-off directory lives outside the run working directory, so it
+          # needs an explicit read-write declaration (host /wl_nas -> pod /mnt/wl_nas).
+          host_volumes: /wl_nas/devops/irformatter-ci/${{ github.run_id }}/${{ github.run_attempt }}:/mnt/wl_nas/devops/irformatter-ci/${{ github.run_id }}/${{ github.run_attempt }}:rw
           extra_env: BOARD_TYPE=${{ env.BOARD_TYPE }},BUILD_TYPE=${{ env.BUILD_TYPE }},ENABLE_ASSERT=${{ env.ENABLE_ASSERT }}
           timeout_minutes: 330
           command: |
