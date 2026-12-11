@@ -13,6 +13,7 @@
 
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/IRPrintingPasses.h"
@@ -26,6 +27,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Regex.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/SystemUtils.h"
@@ -40,6 +42,7 @@
 #include "llvm/Transforms/Utils/TransMemoryAttr.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include <memory>
+#include <string>
 #include <utility>
 
 using namespace llvm;
@@ -97,9 +100,37 @@ int main(int argc, char **argv) {
   cl::HideUnrelatedOptions(FormatterCat);
   cl::ParseCommandLineOptions(argc, argv, "llvm ir formatter\n");
 
-  // Use lazy loading, since we only care about selected global values.
   SMDiagnostic Err;
-  std::unique_ptr<Module> M = parseIRFile(InputFilename, Err, Context);
+  ErrorOr<std::unique_ptr<MemoryBuffer>> BufferOrErr =
+      MemoryBuffer::getFileOrSTDIN(InputFilename);
+  if (std::error_code EC = BufferOrErr.getError()) {
+    SMDiagnostic(InputFilename, SourceMgr::DK_Error, EC.message())
+        .print(argv[0], errs());
+    return 1;
+  }
+  std::unique_ptr<MemoryBuffer> Buffer = std::move(*BufferOrErr);
+
+  // parseIR drops comments; re-emit the "; BackendOption:" prologue lines
+  // downstream backends read. Prologue-only: never promote embedded string
+  // data. Owned copies: in-place -o truncates the mmap-backed input.
+  SmallVector<std::string> BackendOptions;
+  if (identify_magic(Buffer->getBuffer()) != file_magic::bitcode) {
+    StringRef Rest = Buffer->getBuffer();
+    while (!Rest.empty()) {
+      size_t End = Rest.find_first_of("\r\n");
+      StringRef Line = Rest.substr(0, End);
+      StringRef Comment = Line.ltrim();
+      if (!Comment.empty() && !Comment.consume_front(";"))
+        break;
+      if (Comment.ltrim().starts_with("BackendOption:"))
+        BackendOptions.push_back(Line.str());
+      if (End == StringRef::npos)
+        break;
+      Rest = Rest.substr(End + 1);
+    }
+  }
+
+  std::unique_ptr<Module> M = parseIR(*Buffer, Err, Context);
 
   if (!M.get()) {
     Err.print(argv[0], errs());
@@ -133,6 +164,14 @@ int main(int argc, char **argv) {
     PM.addPass(PrintModulePass(Out.os(), "", PreserveAssemblyUseListOrder));
   else if (Force || !CheckBitcodeOutputToConsole(Out.os()))
     PM.addPass(BitcodeWriterPass(Out.os(), PreserveBitcodeUseListOrder));
+
+  if (OutputAssembly) {
+    for (const std::string &Line : BackendOptions)
+      Out.os() << Line << '\n';
+  } else if (!BackendOptions.empty()) {
+    errs() << "warning: BackendOption comments cannot be preserved in bitcode "
+              "output; use -S to keep them\n";
+  }
 
   PM.run(*M, MAM);
 
