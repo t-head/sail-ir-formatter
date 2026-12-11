@@ -18,6 +18,7 @@
 #include "llvm/IR/IRPrintingPasses.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRPrinter/IRPrintingPasses.h"
 #include "llvm/IRReader/IRReader.h"
@@ -36,9 +37,9 @@
 #include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/IPO/StripDeadPrototypes.h"
 #include "llvm/Transforms/IPO/StripSymbols.h"
-#include "llvm/Transforms/Utils/TypingPointers.h"
+#include "llvm/Transforms/Utils/DowngradeMaskedIntrinsics.h"
 #include "llvm/Transforms/Utils/TransMemoryAttr.h"
-#include "llvm/IR/LegacyPassManager.h"
+#include "llvm/Transforms/Utils/TypingPointers.h"
 #include <memory>
 #include <utility>
 
@@ -55,25 +56,35 @@ static cl::opt<std::string> InputFilename(cl::Positional,
 static cl::opt<std::string> OutputFilename("o",
                                            cl::desc("Specify output filename"),
                                            cl::value_desc("filename"),
-                                           cl::init("-"), cl::cat(FormatterCat));
+                                           cl::init("-"),
+                                           cl::cat(FormatterCat));
 
 static cl::opt<bool> Force("f", cl::desc("Enable binary output on terminals"),
                            cl::cat(FormatterCat));
 
-static cl::opt<bool> TypingPtrs("type-pointers",
-                              cl::desc("Typed all opaque pointers"),
-                              cl::init(true),
-                              cl::cat(FormatterCat));
+static cl::opt<bool>
+    TypingPtrs("type-pointers",
+               cl::desc("Typed all opaque pointers (target-llvm=13 only)"),
+               cl::init(true), cl::cat(FormatterCat));
 
-static cl::opt<bool> VerifyPtrs("verify-pointers",
-                              cl::desc("Check no opaque pointers"),
-                              cl::init(false),
-                              cl::cat(FormatterCat));
+static cl::opt<bool>
+    VerifyPtrs("verify-pointers",
+               cl::desc("Check no opaque pointers (target-llvm=13 only)"),
+               cl::init(false), cl::cat(FormatterCat));
 
-static cl::opt<bool> TransMemAttr("trans-memory-attributes",
-                              cl::desc("Transform all memory access attributes"),
-                              cl::init(true),
-                              cl::cat(FormatterCat));
+static cl::opt<bool> TransMemAttr(
+    "trans-memory-attributes",
+    cl::desc("Transform all memory access attributes (target-llvm=13 only)"),
+    cl::init(true), cl::cat(FormatterCat));
+
+enum class TargetLLVM { LLVM13, LLVM18 };
+
+static cl::opt<TargetLLVM> TargetLLVMOpt(
+    "target-llvm",
+    cl::desc("LLVM version of the target(ppu-llc) consuming the output"),
+    cl::values(clEnumValN(TargetLLVM::LLVM13, "13", ""),
+               clEnumValN(TargetLLVM::LLVM18, "18", "")),
+    cl::init(TargetLLVM::LLVM13), cl::cat(FormatterCat));
 
 static cl::opt<bool> OutputAssembly("S",
                                     cl::desc("Write output as LLVM assembly"),
@@ -93,7 +104,7 @@ int main(int argc, char **argv) {
   InitLLVM X(argc, argv);
 
   LLVMContext Context;
-  //Context.setOpaquePointers(false);
+  // Context.setOpaquePointers(false);
   cl::HideUnrelatedOptions(FormatterCat);
   cl::ParseCommandLineOptions(argc, argv, "llvm ir formatter\n");
 
@@ -120,14 +131,19 @@ int main(int argc, char **argv) {
     errs() << EC.message() << '\n';
     return 1;
   }
-  if(TypingPtrs)
-    PM.addPass(TypingPointers());
 
-  if(VerifyPtrs)
-    PM.addPass(VerifyPointers());
+  if (TargetLLVMOpt == TargetLLVM::LLVM18) {
+    PM.addPass(DowngradeMaskedIntrinsics());
+  } else {
+    if (TypingPtrs)
+      PM.addPass(TypingPointers());
 
-  if(TransMemAttr)
-    PM.addPass(TransMemoryAttr());
+    if (VerifyPtrs)
+      PM.addPass(VerifyPointers());
+
+    if (TransMemAttr)
+      PM.addPass(TransMemoryAttr());
+  }
 
   if (OutputAssembly)
     PM.addPass(PrintModulePass(Out.os(), "", PreserveAssemblyUseListOrder));
@@ -136,8 +152,8 @@ int main(int argc, char **argv) {
 
   PM.run(*M, MAM);
 
-  //M->print(Out.os(), nullptr, PreserveAssemblyUseListOrder);
-  // Declare success.
+  // M->print(Out.os(), nullptr, PreserveAssemblyUseListOrder);
+  //  Declare success.
   Out.keep();
 
   return 0;

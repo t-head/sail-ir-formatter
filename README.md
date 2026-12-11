@@ -1,6 +1,9 @@
 # Sail IR Formatter
 
-A command-line tool that converts opaque pointers to typed pointers and rewrites `memory(...)` attributes for compatibility with older LLVM toolchains.
+A command-line tool that prepares LLVM IR for PPU code generation. The output targets one of the two ppu-llc generations, selected with `--target-llvm`:
+
+- `13` (default): converts opaque pointers to typed pointers and rewrites `memory(...)` attributes for the LLVM 13 based ppu-llc.
+- `18`: keeps opaque pointers and `memory(...)` attributes for the LLVM 18 based ppu-llc, only rewriting 3-arg masked intrinsics to the required 4-arg form.
 
 For example, [triton-for-sail](https://github.com/t-head/triton-for-sail/blob/235464c50eb706e09b981198c1117b5a5e6c91b2/third_party/ppu/backend/compiler.py#L471) uses it to prepare LLVM IR for PPU code generation.
 
@@ -22,6 +25,12 @@ Write converted textual IR:
 build/bin/sail-irformatter -S input.ll -o output.ll
 ```
 
+Prepare IR for the LLVM 18 based ppu-llc:
+
+```sh
+build/bin/sail-irformatter --target-llvm=18 -S input.ll -o output.ll
+```
+
 Omit `-S` to write **bitcode**, regardless of the output extension:
 
 ```sh
@@ -36,11 +45,12 @@ build/bin/sail-irformatter -S < input.ll > output.ll
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `--target-llvm=<13\|18>` | `13` | LLVM version of the ppu-llc consuming the output |
 | `-S` | Off | Write textual IR instead of bitcode |
 | `-o <filename>` | `-` | Output file; `-` means standard output |
-| `--type-pointers=<bool>` | `true` | Convert pointers and apply related compatibility handling |
-| `--trans-memory-attributes=<bool>` | `true` | Convert `memory(...)` to legacy attributes |
-| `--verify-pointers` | Off | Check remaining opaque pointers; not full IR verification |
+| `--type-pointers=<bool>` | `true` | Convert pointers and apply related compatibility handling (`--target-llvm=13` only) |
+| `--trans-memory-attributes=<bool>` | `true` | Convert `memory(...)` to legacy attributes (`--target-llvm=13` only) |
+| `--verify-pointers` | Off | Check remaining opaque pointers; not full IR verification (`--target-llvm=13` only) |
 | `-f` | Off | Allow binary output to a terminal |
 
 Use `=false` to disable boolean options. `--help-hidden` includes `-S` and use-list order options omitted from `--help`.
@@ -64,6 +74,7 @@ Tests cover pointers, attributes, and syntax compatibility, including `llvm18_de
 | [`llvm/tools/sail-irformatter/`](llvm/tools/sail-irformatter/) | CLI and conversion pipeline |
 | [`TypingPointers.cpp`](llvm/lib/Transforms/Utils/TypingPointers.cpp) | Pointer conversion and checks |
 | [`TransMemoryAttr.cpp`](llvm/lib/Transforms/Utils/TransMemoryAttr.cpp) | Memory-attribute conversion |
+| [`DowngradeMaskedIntrinsics.cpp`](llvm/lib/Transforms/Utils/DowngradeMaskedIntrinsics.cpp) | 3-arg to 4-arg masked intrinsic rewrite (both target versions) |
 | [`llvm/lib/AsmParser/`](llvm/lib/AsmParser/) | Parsing and syntax compatibility |
 | [`AutoUpgrade.cpp`](llvm/lib/IR/AutoUpgrade.cpp) | Intrinsic compatibility |
 | [`llvm/test/tools/sail-irformatter/`](llvm/test/tools/sail-irformatter/) | Regression tests |
