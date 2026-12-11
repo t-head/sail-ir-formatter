@@ -14,4 +14,5 @@ add_llvm_tool(sail-irformatter
 
   DEPENDS
   intrinsics_gen
+  llvm_vcsrevision_h
   )

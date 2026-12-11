@@ -30,6 +30,7 @@
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/SystemUtils.h"
 #include "llvm/Support/ToolOutputFile.h"
+#include "llvm/Support/VCSRevision.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/IPO/BlockExtractor.h"
 #include "llvm/Transforms/IPO/ExtractGV.h"
@@ -95,7 +96,12 @@ int main(int argc, char **argv) {
   LLVMContext Context;
   //Context.setOpaquePointers(false);
   cl::HideUnrelatedOptions(FormatterCat);
-  cl::ParseCommandLineOptions(argc, argv, "llvm ir formatter\n");
+  cl::AddExtraVersionPrinter([](raw_ostream &OS) {
+#ifdef LLVM_REVISION
+    OS << "  git-rev: " << LLVM_REVISION << "\n";
+#endif
+  });
+  cl::ParseCommandLineOptions(argc, argv, "sail ir formatter\n");
 
   // Use lazy loading, since we only care about selected global values.
   SMDiagnostic Err;
