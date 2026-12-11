@@ -13,6 +13,7 @@
 
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/IRPrintingPasses.h"
@@ -26,6 +27,8 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/LineIterator.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Regex.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/SystemUtils.h"
@@ -97,9 +100,29 @@ int main(int argc, char **argv) {
   cl::HideUnrelatedOptions(FormatterCat);
   cl::ParseCommandLineOptions(argc, argv, "llvm ir formatter\n");
 
-  // Use lazy loading, since we only care about selected global values.
   SMDiagnostic Err;
-  std::unique_ptr<Module> M = parseIRFile(InputFilename, Err, Context);
+  ErrorOr<std::unique_ptr<MemoryBuffer>> BufferOrErr =
+      MemoryBuffer::getFileOrSTDIN(InputFilename);
+  if (std::error_code EC = BufferOrErr.getError()) {
+    SMDiagnostic(InputFilename, SourceMgr::DK_Error, EC.message())
+        .print(argv[0], errs());
+    return 1;
+  }
+  std::unique_ptr<MemoryBuffer> Buffer = std::move(*BufferOrErr);
+
+  // parseIR drops comments, but downstream backends read codegen options
+  // from "; BackendOption:" lines, collect and re-emit them here.
+  SmallVector<StringRef> BackendOptions;
+  if (identify_magic(Buffer->getBuffer()) != file_magic::bitcode) {
+    for (line_iterator I(*Buffer), E; I != E; ++I) {
+      StringRef Comment = I->ltrim();
+      if (Comment.consume_front(";") &&
+          Comment.ltrim().starts_with("BackendOption:"))
+        BackendOptions.push_back(*I);
+    }
+  }
+
+  std::unique_ptr<Module> M = parseIR(*Buffer, Err, Context);
 
   if (!M.get()) {
     Err.print(argv[0], errs());
@@ -133,6 +156,14 @@ int main(int argc, char **argv) {
     PM.addPass(PrintModulePass(Out.os(), "", PreserveAssemblyUseListOrder));
   else if (Force || !CheckBitcodeOutputToConsole(Out.os()))
     PM.addPass(BitcodeWriterPass(Out.os(), PreserveBitcodeUseListOrder));
+
+  if (OutputAssembly) {
+    for (StringRef Line : BackendOptions)
+      Out.os() << Line << '\n';
+  } else if (!BackendOptions.empty()) {
+    errs() << "warning: BackendOption comments cannot be preserved in bitcode "
+              "output; use -S to keep them\n";
+  }
 
   PM.run(*M, MAM);
 
