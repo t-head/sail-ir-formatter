@@ -6,44 +6,45 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/Transforms/Utils/TypingPointers.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/IR/Constant.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstVisitor.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/IR/Intrinsics.h"
-#include "llvm/IR/InlineAsm.h"
-#include "llvm/IR/GlobalVariable.h"
-#include "llvm/IR/Constant.h"
-#include "llvm/IR/Constants.h"
-#include "llvm/IR/DebugInfo.h"
+#include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PassManager.h"
 #include "llvm/IR/ReplaceConstant.h"
 #include "llvm/IR/Use.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Casting.h"
-#include "llvm/Transforms/Utils.h"
 #include "llvm/Support/Process.h"
-#include "llvm/IR/PassManager.h"
-#include "llvm/Transforms/Utils/TypingPointers.h"
 #include "llvm/Support/raw_ostream.h"
-#include "llvm/ADT/SmallSet.h"
+#include "llvm/Transforms/Utils.h"
+#include "llvm/Transforms/Utils/DowngradeMaskedIntrinsics.h"
 #include <map>
 #include <set>
 
@@ -150,9 +151,6 @@ public:
   void removeDeadValue();
   void removeFakeCast(Module &M);
 
-  // Process masked intrinsics from 3-arg to 4-arg form.
-  bool processMaskedIntrinsics(Module &M);
-
   bool runOnModule(Module &M);
 };
 }
@@ -206,16 +204,11 @@ static void convertConstantToInstGVs(Module &M) {
   convertUsersOfConstantsToInstructions(ConvertList);
 }
 
-static bool isMaskedIntrinsic(unsigned IID) {
-  return IID == Intrinsic::masked_store || IID == Intrinsic::masked_load ||
-         IID == Intrinsic::masked_gather || IID == Intrinsic::masked_scatter;
-}
-
 bool PointersAnalyzer::runOnModule(Module& M) {
 
   for(Function &F : M.functions()) {
-    // Masked intrinsics need 4-arg signature for ppu-llc (LLVM 13),
-    // handled separately by processMaskedIntrinsics().
+    // Masked intrinsics need the 4-arg signature for ppu-llc,
+    // handled separately by downgradeMaskedIntrinsics().
     if (isMaskedIntrinsic(F.getIntrinsicID()))
       continue;
     FunctionMap[&F] = false;
@@ -237,7 +230,7 @@ bool PointersAnalyzer::runOnModule(Module& M) {
 
   processFunctions(M);
 
-  processMaskedIntrinsics(M);
+  Changed |= downgradeMaskedIntrinsics(M);
 
   processIdentifiedStructTypes(M);
 
@@ -2291,124 +2284,6 @@ void PointersAnalyzer::processFunctions(Module& M) {
     }
   }
 }
-
-bool PointersAnalyzer::processMaskedIntrinsics(Module &M) {
-  SmallVector<Function *, 8> DeclsToUpgrade;
-  for (Function &F : M) {
-    if (!F.isDeclaration()) continue;
-    unsigned IID = F.getIntrinsicID();
-    if (!isMaskedIntrinsic(F.getIntrinsicID())) continue;
-    if (F.arg_size() != 3) continue;
-    DeclsToUpgrade.push_back(&F);
-  }
-  if (DeclsToUpgrade.empty())
-    return Changed;
-
-  for (Function *OldFn : DeclsToUpgrade) {
-    Intrinsic::ID IID = OldFn->getIntrinsicID();
-    bool IsLoadGather = (IID == Intrinsic::masked_load ||
-                         IID == Intrinsic::masked_gather);
-    unsigned PtrIdx = IsLoadGather ? 0 : 1;
-    Type *RetTy = OldFn->getReturnType();
-    Type *PtrTy = PointerType::get(M.getContext(), 0);
-
-    // Build 4-arg function type
-    SmallVector<Type *, 4> NewParams;
-    if (IsLoadGather) {
-      // (ptr, i32, mask, passthru)
-      NewParams.push_back(PtrTy);
-      NewParams.push_back(Type::getInt32Ty(M.getContext()));
-      NewParams.push_back(OldFn->getArg(1)->getType());
-      NewParams.push_back(OldFn->getArg(2)->getType());
-    } else {
-      // (val, ptr, i32, mask)
-      NewParams.push_back(OldFn->getArg(0)->getType());
-      NewParams.push_back(PtrTy);
-      NewParams.push_back(Type::getInt32Ty(M.getContext()));
-      NewParams.push_back(OldFn->getArg(2)->getType());
-    }
-
-    FunctionType *NewFTy =
-        FunctionType::get(RetTy, NewParams, /*isVarArg=*/false);
-
-    // Rename old and create new declaration
-    std::string OrigName = std::string(OldFn->getName());
-    OldFn->setName(OrigName + ".old");
-    Function *NewFn = Function::Create(NewFTy, OldFn->getLinkage(),
-                                       OldFn->getAddressSpace(),
-                                       OrigName, &M);
-    NewFn->copyAttributesFrom(OldFn);
-
-    // Replace all uses
-    while (!OldFn->use_empty()) {
-      User *Usr = *OldFn->user_begin();
-      CallBase *CB = dyn_cast<CallBase>(Usr);
-      if (CB && CB->getCalledFunction() == OldFn) {
-        // Compute alignment from param attribute or data layout
-        Value *PtrOp = CB->getArgOperand(PtrIdx);
-        unsigned AlignVal = 1;
-        if (Argument *A = dyn_cast<Argument>(PtrOp)) {
-          if (A->hasAttribute(Attribute::Alignment)) {
-            MaybeAlign MA = A->getAttribute(Attribute::Alignment).getAlignment();
-            if (MA) AlignVal = MA->value();
-          }
-        }
-        if (AlignVal == 1) {
-          Attribute AlignAttr = CB->getParamAttr(PtrIdx, Attribute::Alignment);
-          if (AlignAttr.isValid()) {
-            MaybeAlign MA = AlignAttr.getAlignment();
-            if (MA && MA->value() != 0) AlignVal = MA->value();
-          }
-        }
-        if (AlignVal == 1) {
-          Type *ValTy = IsLoadGather ? RetTy : OldFn->getArg(0)->getType();
-          unsigned EltSize =
-              ValTy->getScalarType()->getPrimitiveSizeInBits() / 8;
-          Align DefaultAlign(EltSize ? EltSize : 4);
-          Align PtrAlign = PtrOp->getPointerAlignment(M.getDataLayout());
-          AlignVal = std::max(DefaultAlign, PtrAlign).value();
-        }
-
-        Value *AlignOp =
-            ConstantInt::get(Type::getInt32Ty(M.getContext()), AlignVal);
-
-        SmallVector<Value *, 4> NewArgs;
-        if (IsLoadGather) {
-          NewArgs.push_back(CB->getArgOperand(0)); // ptr
-          NewArgs.push_back(AlignOp);
-          NewArgs.push_back(CB->getArgOperand(1)); // mask
-          NewArgs.push_back(CB->getArgOperand(2)); // passthru
-        } else {
-          NewArgs.push_back(CB->getArgOperand(0)); // val
-          NewArgs.push_back(CB->getArgOperand(1)); // ptr
-          NewArgs.push_back(AlignOp);
-          NewArgs.push_back(CB->getArgOperand(2)); // mask
-        }
-
-        CallInst *NewCall = CallInst::Create(NewFTy, NewFn, NewArgs, "", CB);
-        NewCall->setCallingConv(CB->getCallingConv());
-        NewCall->setDebugLoc(CB->getDebugLoc());
-        NewCall->copyMetadata(*CB);
-        if (auto *OldCI = dyn_cast<CallInst>(CB))
-          NewCall->setTailCallKind(OldCI->getTailCallKind());
-
-        if (IsLoadGather)
-          CB->replaceAllUsesWith(NewCall);
-        CB->eraseFromParent();
-      } else {
-        CB
-            ? CB->replaceUsesOfWith(OldFn, ConstantExpr::getBitCast(NewFn, OldFn->getType()))
-            : Usr->replaceUsesOfWith(OldFn, ConstantExpr::getBitCast(NewFn, OldFn->getType()));
-      }
-    }
-    OldFn->removeDeadConstantUsers();
-    OldFn->eraseFromParent();
-    Changed = true;
-  }
-
-  return Changed;
-}
-
 
 #define DEBUG_TYPE "verify-pointers"
 
