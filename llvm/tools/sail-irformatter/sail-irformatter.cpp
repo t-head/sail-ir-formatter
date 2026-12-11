@@ -27,7 +27,6 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/InitLLVM.h"
-#include "llvm/Support/LineIterator.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Regex.h"
 #include "llvm/Support/SourceMgr.h"
@@ -43,6 +42,7 @@
 #include "llvm/Transforms/Utils/TransMemoryAttr.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include <memory>
+#include <string>
 #include <utility>
 
 using namespace llvm;
@@ -110,15 +110,23 @@ int main(int argc, char **argv) {
   }
   std::unique_ptr<MemoryBuffer> Buffer = std::move(*BufferOrErr);
 
-  // parseIR drops comments, but downstream backends read codegen options
-  // from "; BackendOption:" lines, collect and re-emit them here.
-  SmallVector<StringRef> BackendOptions;
+  // parseIR drops comments; re-emit the "; BackendOption:" prologue lines
+  // downstream backends read. Prologue-only: never promote embedded string
+  // data. Owned copies: in-place -o truncates the mmap-backed input.
+  SmallVector<std::string> BackendOptions;
   if (identify_magic(Buffer->getBuffer()) != file_magic::bitcode) {
-    for (line_iterator I(*Buffer), E; I != E; ++I) {
-      StringRef Comment = I->ltrim();
-      if (Comment.consume_front(";") &&
-          Comment.ltrim().starts_with("BackendOption:"))
-        BackendOptions.push_back(*I);
+    StringRef Rest = Buffer->getBuffer();
+    while (!Rest.empty()) {
+      size_t End = Rest.find_first_of("\r\n");
+      StringRef Line = Rest.substr(0, End);
+      StringRef Comment = Line.ltrim();
+      if (!Comment.empty() && !Comment.consume_front(";"))
+        break;
+      if (Comment.ltrim().starts_with("BackendOption:"))
+        BackendOptions.push_back(Line.str());
+      if (End == StringRef::npos)
+        break;
+      Rest = Rest.substr(End + 1);
     }
   }
 
@@ -158,7 +166,7 @@ int main(int argc, char **argv) {
     PM.addPass(BitcodeWriterPass(Out.os(), PreserveBitcodeUseListOrder));
 
   if (OutputAssembly) {
-    for (StringRef Line : BackendOptions)
+    for (const std::string &Line : BackendOptions)
       Out.os() << Line << '\n';
   } else if (!BackendOptions.empty()) {
     errs() << "warning: BackendOption comments cannot be preserved in bitcode "
