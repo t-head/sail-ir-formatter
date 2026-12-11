@@ -95,7 +95,10 @@ int main(int argc, char **argv) {
   LLVMContext Context;
   //Context.setOpaquePointers(false);
   cl::HideUnrelatedOptions(FormatterCat);
-  cl::ParseCommandLineOptions(argc, argv, "llvm ir formatter\n");
+  cl::AddExtraVersionPrinter([](raw_ostream &OS) {
+    OS << "  git-rev: " << SAIL_IRFORMATTER_GIT_REV << "\n";
+  });
+  cl::ParseCommandLineOptions(argc, argv, "sail ir formatter\n");
 
   // Use lazy loading, since we only care about selected global values.
   SMDiagnostic Err;
