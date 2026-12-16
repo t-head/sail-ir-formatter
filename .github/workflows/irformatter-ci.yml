@@ -42,8 +42,6 @@ env:
 
 jobs:
   build-and-test:
-    # Never run fork pull requests on self-hosted infrastructure.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
