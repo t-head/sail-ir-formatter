@@ -838,15 +838,17 @@ void PointersAnalyzer::processVector(Value* VVal, VectorType* NewTy) {
           OriginFalse = ReplaceValue[OriginFalse];
         if (ReplaceValue.find(OriginTrue) != ReplaceValue.end())
           OriginTrue = ReplaceValue[OriginTrue];
-        if (AggregateMap.find(OriginTrue) != AggregateMap.end() &&
-            AggregateMap.find(OriginFalse) != AggregateMap.end()) {
-          auto *NewSelct =
-              B.CreateSelect(SelectI->getCondition(), AggregateMap[OriginTrue],
-                             AggregateMap[OriginFalse]);
-          NewSelct = processPtr(B, NewSelct, SelectI->getType());
-          SelectI->replaceAllUsesWith(NewSelct);
-          SelectI->eraseFromParent();
-        }
+        Value *NewTrue = AggregateMap.find(OriginTrue) != AggregateMap.end()
+                             ? AggregateMap[OriginTrue]
+                             : processOpaqueOperand(B, OriginTrue, NewTy);
+        Value *NewFalse = AggregateMap.find(OriginFalse) != AggregateMap.end()
+                              ? AggregateMap[OriginFalse]
+                              : processOpaqueOperand(B, OriginFalse, NewTy);
+        auto *NewSelct =
+            B.CreateSelect(SelectI->getCondition(), NewTrue, NewFalse);
+        NewSelct = processPtr(B, NewSelct, SelectI->getType());
+        SelectI->replaceAllUsesWith(NewSelct);
+        SelectI->eraseFromParent();
       } else {
         OtherUse = true;
       }
@@ -1621,8 +1623,17 @@ void PointersAnalyzer::visitSelectInst(SelectInst &I) {
   Value* Condition = I.getCondition();
   Value* TrueVal = I.getTrueValue();
   Value* FalseVal = I.getFalseValue();
-  if(!I.getType()->isOpaquePointerTy())
+  if(!I.getType()->isOpaquePointerTy()) {
+    if(!isContainOpaquePointers(I.getType()))
+      return;
+    Type* NewTy = processType(I.getType());
+    Value* NewSel = B.CreateSelect(Condition,
+                                   processOpaqueOperand(B, TrueVal, NewTy),
+                                   processOpaqueOperand(B, FalseVal, NewTy));
+    I.replaceAllUsesWith(processPtr(B, NewSel, I.getType()));
+    I.eraseFromParent();
     return;
+  }
   if(TrueVal->getType()->isOpaquePointerTy()) {
     Type* Int8Ptr = PointerType::get(Type::getInt8Ty(Ctx), TrueVal->getType()->getPointerAddressSpace(), true);
     TrueVal = B.CreateBitCast(TrueVal, Int8Ptr);
