@@ -195,6 +195,7 @@ enum Kind {
   kw_readwrite,
   kw_argmem,
   kw_inaccessiblemem,
+  kw_target_mem,
 
   // Legacy memory attributes:
   // kw_argmemonly,

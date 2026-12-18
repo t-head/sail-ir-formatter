@@ -2296,6 +2296,8 @@ static std::optional<MemoryEffects::Location> keywordToLoc(lltok::Kind Tok) {
     return MemoryEffects::ArgMem;
   case lltok::kw_inaccessiblemem:
     return MemoryEffects::InaccessibleMem;
+  case lltok::kw_target_mem:
+    return MemoryEffects::Other;
   default:
     return std::nullopt;
   }
@@ -2318,6 +2320,7 @@ static std::optional<ModRefInfo> keywordToModRef(lltok::Kind Tok) {
 
 std::optional<MemoryEffects> LLParser::parseMemoryAttr() {
   MemoryEffects ME = MemoryEffects::none();
+  ModRefInfo TargetMR = ModRefInfo::NoModRef;
 
   // We use syntax like memory(argmem: read), so the colon should not be
   // interpreted as a label terminator.
@@ -2344,7 +2347,7 @@ std::optional<MemoryEffects> LLParser::parseMemoryAttr() {
     std::optional<ModRefInfo> MR = keywordToModRef(Lex.getKind());
     if (!MR) {
       if (!Loc)
-        tokError("expected memory location (argmem, inaccessiblemem) "
+        tokError("expected memory location (argmem, inaccessiblemem, target_mem) "
                  "or access kind (none, read, write, readwrite)");
       else
         tokError("expected access kind (none, read, write, readwrite)");
@@ -2354,7 +2357,10 @@ std::optional<MemoryEffects> LLParser::parseMemoryAttr() {
     Lex.Lex();
     if (Loc) {
       SeenLoc = true;
-      ME = ME.getWithModRef(*Loc, *MR);
+      if (*Loc == MemoryEffects::Other)
+        TargetMR = *MR;
+      else
+        ME = ME.getWithModRef(*Loc, *MR);
     } else {
       if (SeenLoc) {
         tokError("default access kind must be specified first");
@@ -2363,8 +2369,10 @@ std::optional<MemoryEffects> LLParser::parseMemoryAttr() {
       ME = MemoryEffects(*MR);
     }
 
+    // Target memory has no legacy location and must not narrow Other.
     if (EatIfPresent(lltok::rparen))
-      return ME;
+      return ME.getWithModRef(MemoryEffects::Other,
+                             ME.getModRef(MemoryEffects::Other) | TargetMR);
   } while (EatIfPresent(lltok::comma));
 
   tokError("unterminated memory attribute");
