@@ -770,6 +770,13 @@ Constant* PointersAnalyzer::processConstant(Constant* CVal) {
       return ConstantExpr::getBitCast(CVal, I8Ptr);
     }
   } else if (isContainOpaquePointers(CVal->getType())) {
+    // A vector-to-scalar pointer bitcast is invalid; rebuild elementwise.
+    if (auto *CV = dyn_cast<ConstantVector>(CVal)) {
+      SmallVector<Constant *, 8> Elts;
+      for (unsigned I = 0, E = CV->getNumOperands(); I != E; ++I)
+        Elts.push_back(processConstant(cast<Constant>(CV->getOperand(I))));
+      return ConstantVector::get(Elts);
+    }
     Type* I8Ptr = PointerType::get(Type::getInt8Ty(Ctx),
                                   CVal->getType()->getPointerAddressSpace(), true);
     return ConstantExpr::getBitCast(CVal, I8Ptr);
