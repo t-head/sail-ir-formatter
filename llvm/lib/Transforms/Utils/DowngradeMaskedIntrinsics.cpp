@@ -47,7 +47,7 @@ bool llvm::downgradeMaskedIntrinsics(Module &M) {
         (IID == Intrinsic::masked_load || IID == Intrinsic::masked_gather);
     unsigned PtrIdx = IsLoadGather ? 0 : 1;
     Type *RetTy = OldFn->getReturnType();
-    Type *PtrTy = PointerType::get(M.getContext(), 0);
+    Type *PtrTy = OldFn->getArg(PtrIdx)->getType();
 
     // Build 4-arg function type
     SmallVector<Type *, 4> NewParams;
