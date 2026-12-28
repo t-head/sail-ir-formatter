@@ -692,6 +692,8 @@ lltok::Kind LLLexer::LexIdentifier() {
   KEYWORD(argmem);
   KEYWORD(inaccessiblemem);
   KEYWORD(target_mem);
+  KEYWORD(target_mem0);
+  KEYWORD(target_mem1);
   KEYWORD(argmemonly);
   KEYWORD(inaccessiblememonly);
   KEYWORD(inaccessiblemem_or_argmemonly);
