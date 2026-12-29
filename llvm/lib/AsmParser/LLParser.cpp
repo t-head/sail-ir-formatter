@@ -2322,7 +2322,6 @@ static std::optional<ModRefInfo> keywordToModRef(lltok::Kind Tok) {
 
 std::optional<MemoryEffects> LLParser::parseMemoryAttr() {
   MemoryEffects ME = MemoryEffects::none();
-  ModRefInfo TargetMR = ModRefInfo::NoModRef;
   ModRefInfo TargetMR0 = ModRefInfo::NoModRef;
   ModRefInfo TargetMR1 = ModRefInfo::NoModRef;
 
@@ -2338,6 +2337,7 @@ std::optional<MemoryEffects> LLParser::parseMemoryAttr() {
   }
 
   bool SeenLoc = false;
+  bool SeenNumberedTargetLoc = false;
   do {
     lltok::Kind LocTok = Lex.getKind();
     std::optional<MemoryEffects::Location> Loc = keywordToLoc(LocTok);
@@ -2362,14 +2362,21 @@ std::optional<MemoryEffects> LLParser::parseMemoryAttr() {
     Lex.Lex();
     if (Loc) {
       SeenLoc = true;
-      if (LocTok == lltok::kw_target_mem0)
-        TargetMR0 = *MR;
-      else if (LocTok == lltok::kw_target_mem1)
-        TargetMR1 = *MR;
-      else if (*Loc == MemoryEffects::Other)
-        TargetMR = *MR;
-      else
+      if (*Loc != MemoryEffects::Other) {
         ME = ME.getWithModRef(*Loc, *MR);
+      } else if (LocTok == lltok::kw_target_mem) {
+        if (SeenNumberedTargetLoc) {
+          tokError("target memory default access kind must be specified first");
+          return std::nullopt;
+        }
+        TargetMR0 = TargetMR1 = *MR;
+      } else {
+        SeenNumberedTargetLoc = true;
+        if (LocTok == lltok::kw_target_mem0)
+          TargetMR0 = *MR;
+        else
+          TargetMR1 = *MR;
+      }
     } else {
       if (SeenLoc) {
         tokError("default access kind must be specified first");
@@ -2382,7 +2389,7 @@ std::optional<MemoryEffects> LLParser::parseMemoryAttr() {
     if (EatIfPresent(lltok::rparen))
       return ME.getWithModRef(
           MemoryEffects::Other,
-          ME.getModRef(MemoryEffects::Other) | TargetMR | TargetMR0 | TargetMR1);
+          ME.getModRef(MemoryEffects::Other) | TargetMR0 | TargetMR1);
   } while (EatIfPresent(lltok::comma));
 
   tokError("unterminated memory attribute");
