@@ -18,9 +18,9 @@ on:
         options: ['Off', 'On']
         default: 'Off'
       triton_ref:
-        description: triton-for-sail ref (release/3.7.x release tag by default)
+        description: triton-for-sail ref (pinned 3.7.x commit by default)
         type: string
-        default: '3.7.0+v0.1.0'
+        default: '47f31a4bfb38512f8f74fd0367ef87972b252170'
 
 permissions:
   contents: read
@@ -30,14 +30,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Single pin site: same image as triton-for-sail 3.7.0+v0.1.0 PPU CI.
+  # Single pin site: same image as triton-for-sail release/3.7.x PPU CI.
   CI_IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.13.0-ubuntu24.04-hggcrt3-py312-20261005
   # Defaults match tmake.build; workflow_dispatch can override them.
   BUILD_TYPE: ${{ github.event.inputs.build_type || 'Release' }}
   ENABLE_ASSERT: ${{ github.event.inputs.assertions || 'Off' }}
   # Triton is rebuilt against the freshly built sail-irformatter and tested on 890P.
   TRITON_REPO: t-head/triton-for-sail
-  TRITON_REF: ${{ github.event.inputs.triton_ref || '3.7.0+v0.1.0' }}
+  TRITON_REF: ${{ github.event.inputs.triton_ref || '47f31a4bfb38512f8f74fd0367ef87972b252170' }}
   BOARD_TYPE: ZW-M890P
 
 jobs:
@@ -75,8 +75,8 @@ jobs:
           command: |
             set -o pipefail
             git config --global --add safe.directory '*'
-            # Fix: image bakes in PIP_INDEX_URL pointing to unreachable internal server
-            unset PIP_INDEX_URL
+            # Use the Aliyun PyPI mirror for build and test dependencies.
+            export PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
             # Fix: image bakes in git insteadOf redirecting github.com to unreachable internal gerrit
             git config --global --unset-all url.https://ai-gerrit.eng.t-head.cn/Public/Github/.insteadOf 2>/dev/null || true
             SRC=/workspace/source
